@@ -1,0 +1,289 @@
+#!/usr/bin/env bash
+# ubuntu-shell — lightweight persistent / ephemeral Ubuntu container shell via rootless Podman
+set -euo pipefail
+
+PROG="${0##*/}"
+VERSION="1.0.0"
+LABEL="ubuntu-shell.managed=true"
+PREFIX="ubuntu-shell-"
+DEFAULT_IMAGE="${UBUNTU_SHELL_IMAGE:-ubuntu:26.04}"
+DEFAULT_SHELL="${UBUNTU_SHELL_SHELL:-/bin/bash}"
+
+TEMP=0
+RECREATE=0
+NAME="default"
+NAME_SET=0
+IMAGE="$DEFAULT_IMAGE"
+IMAGE_SET=0
+WORKDIR="/root"
+WORKDIR_SET=0
+SHELL_BIN="$DEFAULT_SHELL"
+PULL=0
+QUIET=0
+DRY_RUN=0
+LIST=0
+DELETE=""
+DELETE_ALL=0
+WORKSPACE=0
+COMMAND=""
+declare -a VOLUMES=() ENVS=() CMD_ARGS=()
+
+usage() {
+  cat <<EOF
+$PROG $VERSION — lightweight Ubuntu container shell (Podman)
+
+Usage:
+  $PROG [OPTIONS] [COMMAND [ARGS...]]
+
+Default (no command): opens an interactive shell in a persistent Ubuntu container.
+State (packages installed, files, etc.) persists between runs.
+Running it in multiple terminals enters the same container concurrently.
+
+Modes:
+  -t, --temp              Ephemeral shell: fresh container, removed on exit
+  -r, --recreate          Wipe and recreate the persistent container (fresh state)
+  -n, --name NAME         Persistent container name (default: default)
+  -i, --image IMAGE       Ubuntu image (default: $DEFAULT_IMAGE)
+  -W, --workspace         Mount current directory at /workspace (and cd there)
+  -v, --volume SPEC       Extra bind mount HOST:CONTAINER[:OPTS] (repeatable, create only)
+  -w, --workdir DIR       Working directory inside container (default: /root)
+  -e, --env KEY=VALUE     Environment variable for this invocation (repeatable)
+  -c, --command CMD       Run CMD through the shell inside the container, then exit
+      --shell PATH        Shell to use (default: $DEFAULT_SHELL)
+      --pull              Force-pull the image first
+
+Management:
+  -l, --list              List persistent ubuntu-shell containers
+  -D, --delete NAME       Delete a persistent container (all its state is lost)
+      --delete-all        Delete all persistent ubuntu-shell containers
+
+Other:
+  -q, --quiet             Suppress informational messages
+      --dry-run           Print podman command(s) without running them
+  -h, --help              Show this help
+  -V, --version           Show version
+
+Examples:
+  $PROG                          # persistent default shell
+  $PROG -n test                  # separate persistent shell named "test"
+  $PROG -t                       # temporary shell, discarded on exit
+  $PROG -t -c 'apt update'       # one-off command in a temp container
+  $PROG -W                       # persistent shell with \$PWD mounted at /workspace
+  $PROG -c 'uname -a'            # one-off command in the persistent container
+  $PROG -- ls -la /root          # same, command args form
+  $PROG --recreate               # reset default persistent container
+  $PROG --list
+  $PROG --delete test
+
+Env vars:
+  UBUNTU_SHELL_IMAGE   default image (currently $DEFAULT_IMAGE)
+  UBUNTU_SHELL_SHELL   default shell (currently $DEFAULT_SHELL)
+EOF
+}
+
+die() { echo "$PROG: error: $*" >&2; exit 1; }
+info() { [ "$QUIET" -eq 1 ] || echo "==> $*" >&2; }
+
+need_arg() { [ "$#" -ge 2 ] || die "option '$1' requires an argument"; }
+
+validate_name() {
+  local n="$1"
+  [[ "$n" =~ ^[a-zA-Z0-9][a-zA-Z0-9_.-]*$ ]] || die "invalid name '$n' (use letters, digits, '-', '_', '.')"
+}
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -h|--help) usage; exit 0 ;;
+    -V|--version) echo "$PROG $VERSION"; exit 0 ;;
+    -t|--temp) TEMP=1; shift ;;
+    -r|--recreate) RECREATE=1; shift ;;
+    -n|--name) need_arg "$@"; NAME="$2"; NAME_SET=1; shift 2 ;;
+    -i|--image) need_arg "$@"; IMAGE="$2"; IMAGE_SET=1; shift 2 ;;
+    -W|--workspace) WORKSPACE=1; shift ;;
+    -v|--volume) need_arg "$@"; [[ "$2" == *:* ]] || die "invalid volume '$2' (expected HOST:CONTAINER[:OPTS])"; VOLUMES+=("$2"); shift 2 ;;
+    -w|--workdir) need_arg "$@"; WORKDIR="$2"; WORKDIR_SET=1; shift 2 ;;
+    -e|--env) need_arg "$@"; ENVS+=("$2"); shift 2 ;;
+    -c|--command) need_arg "$@"; COMMAND="$2"; shift 2 ;;
+    --shell) need_arg "$@"; SHELL_BIN="$2"; shift 2 ;;
+    --pull) PULL=1; shift ;;
+    -l|--list) LIST=1; shift ;;
+    -D|--delete) need_arg "$@"; DELETE="$2"; shift 2 ;;
+    --delete-all) DELETE_ALL=1; shift ;;
+    -q|--quiet) QUIET=1; shift ;;
+    --dry-run) DRY_RUN=1; shift ;;
+    --) shift; CMD_ARGS=("$@"); break ;;
+    -*) die "unknown option '$1' (see --help)" ;;
+    *) CMD_ARGS=("$@"); break ;;
+  esac
+done
+
+command -v podman >/dev/null 2>&1 || die "podman is not installed"
+validate_name "$NAME"
+CNAME="${PREFIX}${NAME}"
+
+if [ -n "$COMMAND" ] && [ "${#CMD_ARGS[@]}" -gt 0 ]; then
+  die "use either -c/--command or trailing COMMAND args, not both"
+fi
+
+if [ "$WORKSPACE" -eq 1 ]; then
+  case "$PWD" in
+    *:*) die "current directory contains ':' and cannot be bind-mounted: $PWD" ;;
+  esac
+  VOLUMES+=("$PWD:/workspace")
+  if [ "$WORKDIR_SET" -eq 0 ]; then
+    WORKDIR="/workspace"
+  fi
+fi
+
+if [ "$TEMP" -eq 1 ] && [ "$RECREATE" -eq 1 ]; then
+  die "--temp and --recreate cannot be combined"
+fi
+if [ "$TEMP" -eq 1 ] && [ "$NAME_SET" -eq 1 ]; then
+  die "--temp and --name cannot be combined (temp containers are unnamed)"
+fi
+
+print_cmd() {
+  printf '+'
+  printf ' %q' "$@"
+  printf '\n'
+}
+
+run_live() {
+  if [ "$DRY_RUN" -eq 1 ]; then
+    print_cmd "$@"
+  else
+    "$@"
+  fi
+}
+
+run_quiet() {
+  if [ "$DRY_RUN" -eq 1 ]; then
+    print_cmd "$@"
+  else
+    "$@" >/dev/null
+  fi
+}
+
+container_exists() {
+  podman container exists "$1" 2>/dev/null
+}
+
+# ---- management commands (exit early) ----
+if [ "$DELETE_ALL" -eq 1 ]; then
+  mapfile -t names < <(podman ps -a --filter "label=$LABEL" --format '{{.Names}}' 2>/dev/null || true)
+  if [ "${#names[@]}" -eq 0 ]; then
+    echo "No persistent ubuntu-shell containers to delete."
+    exit 0
+  fi
+  for n in "${names[@]}"; do
+    info "Deleting $n ..."
+    run_quiet podman rm -f -t 0 "$n"
+  done
+  exit 0
+fi
+
+if [ -n "$DELETE" ]; then
+  validate_name "$DELETE"
+  dc="${PREFIX}${DELETE}"
+  if ! container_exists "$dc"; then
+    die "no such persistent container: $dc"
+  fi
+  info "Deleting $dc ..."
+  run_quiet podman rm -f -t 0 "$dc"
+  exit 0
+fi
+
+if [ "$LIST" -eq 1 ]; then
+  mapfile -t rows < <(podman ps -a --filter "label=$LABEL" --format '{{.Names}}\t{{.Status}}\t{{.Image}}' 2>/dev/null || true)
+  if [ "${#rows[@]}" -eq 0 ]; then
+    echo "No persistent ubuntu-shell containers. Run '$PROG' to create one."
+    exit 0
+  fi
+  printf '%-28s %-26s %s\n' "NAME" "STATUS" "IMAGE"
+  for r in "${rows[@]}"; do
+    IFS=$'\t' read -r n s i <<<"$r"
+    printf '%-28s %-26s %s\n' "$n" "$s" "$i"
+  done
+  exit 0
+fi
+
+# ---- tty / stdin flags ----
+TTY_ARGS=()
+if [ -t 0 ] && [ -t 1 ]; then
+  TTY_ARGS=(-it)
+else
+  TTY_ARGS=(-i)
+fi
+
+# ---- ephemeral mode ----
+if [ "$TEMP" -eq 1 ]; then
+  args=(run --rm "${TTY_ARGS[@]}" --hostname "ubuntu-shell-temp" -w "$WORKDIR")
+  [ "$PULL" -eq 1 ] && args+=(--pull=always)
+  for v in "${VOLUMES[@]}"; do args+=(-v "$v"); done
+  for e in "${ENVS[@]}"; do args+=(-e "$e"); done
+  args+=("$IMAGE")
+  if [ -n "$COMMAND" ]; then
+    args+=("$SHELL_BIN" -c "$COMMAND")
+  elif [ "${#CMD_ARGS[@]}" -gt 0 ]; then
+    args+=("${CMD_ARGS[@]}")
+  else
+    args+=("$SHELL_BIN")
+  fi
+  run_live podman "${args[@]}"
+  exit $?
+fi
+
+# ---- persistent mode ----
+if container_exists "$CNAME"; then
+  if [ "$RECREATE" -eq 1 ]; then
+    info "Recreating persistent container '$CNAME' (old state will be lost)..."
+    run_quiet podman rm -f -t 0 "$CNAME"
+  else
+    if [ "${#VOLUMES[@]}" -gt 0 ]; then
+      die "container '$CNAME' already exists; cannot add mounts to it. Use --recreate to recreate it (state will be lost)."
+    fi
+    stored_img="$(podman inspect --format '{{index .Config.Labels "ubuntu-shell.image"}}' "$CNAME" 2>/dev/null || true)"
+    if [ "$IMAGE_SET" -eq 1 ] && [ -n "$stored_img" ] && [ "$stored_img" != "$IMAGE" ]; then
+      info "note: existing container '$CNAME' uses image '$stored_img'; requested '$IMAGE' will be used after --recreate"
+    fi
+  fi
+fi
+
+if ! container_exists "$CNAME"; then
+  args=(run -d --name "$CNAME" --hostname "$CNAME" \
+        --label "$LABEL" --label "ubuntu-shell.image=$IMAGE" \
+        -w "$WORKDIR")
+  [ "$PULL" -eq 1 ] && args+=(--pull=always)
+  for v in "${VOLUMES[@]}"; do args+=(-v "$v"); done
+  args+=("$IMAGE" sleep infinity)
+  info "Creating persistent container '$CNAME' from $IMAGE ..."
+  if [ "$DRY_RUN" -eq 1 ]; then
+    print_cmd podman "${args[@]}"
+  else
+    if ! podman "${args[@]}" >/dev/null; then
+      die "failed to create container '$CNAME'"
+    fi
+  fi
+fi
+
+if [ "$DRY_RUN" -eq 0 ]; then
+  running="$(podman inspect --format '{{.State.Running}}' "$CNAME" 2>/dev/null || echo false)"
+  if [ "$running" != "true" ]; then
+    info "Starting container '$CNAME' ..."
+    podman start "$CNAME" >/dev/null
+  fi
+else
+  print_cmd podman start "$CNAME"
+fi
+
+args=(exec "${TTY_ARGS[@]}" -w "$WORKDIR")
+for e in "${ENVS[@]}"; do args+=(-e "$e"); done
+args+=("$CNAME")
+if [ -n "$COMMAND" ]; then
+  args+=("$SHELL_BIN" -c "$COMMAND")
+elif [ "${#CMD_ARGS[@]}" -gt 0 ]; then
+  args+=("${CMD_ARGS[@]}")
+else
+  args+=("$SHELL_BIN")
+fi
+run_live podman "${args[@]}"
